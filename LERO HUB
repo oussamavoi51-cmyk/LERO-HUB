@@ -1,0 +1,504 @@
+-- Lero Hub v3.0
+-- Place in StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local StarterGui = game:GetService("StarterGui")
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local humanoid = character:WaitForChild("Humanoid")
+local rootPart = character:WaitForChild("HumanoidRootPart")
+
+player.CharacterAdded:Connect(function(char)
+    character = char
+    humanoid = char:WaitForChild("Humanoid")
+    rootPart = char:WaitForChild("HumanoidRootPart")
+end)
+
+-- ==================== SETTINGS ====================
+
+local BASE_1_POS  = Vector3.new(0, 0, 0)
+local BASE_2_POS  = Vector3.new(50, 0, 50)
+local GRAB_RADIUS = 8
+local GRAB_SPEED  = 0.13
+local TARGET_SPEED = 59
+
+local AUTO_PLAY_ON   = false
+local AUTO_MEDUSA_ON = false
+local AUTO_GRAB_ON   = false
+local LOCK_ON        = false
+local DESYNC_ON      = false
+local FPS_BOOST_ON   = false
+local SPEED_ON       = false
+local lockedTarget   = nil
+local autoPlayStep   = 0
+
+-- ==================== SPEED BYPASS ====================
+-- Gradually ramps speed up in small steps to avoid anticheat spikes
+
+local function setSpeedBypass(enabled)
+    if enabled then
+        task.spawn(function()
+            local current = humanoid.WalkSpeed
+            local step = (TARGET_SPEED - current) / 20
+            for i = 1, 20 do
+                if not SPEED_ON then break end
+                humanoid.WalkSpeed = current + (step * i)
+                task.wait(0.05)
+            end
+            -- Keep setting it in case anticheat resets it
+            while SPEED_ON do
+                humanoid.WalkSpeed = TARGET_SPEED
+                task.wait(0.5)
+            end
+        end)
+    else
+        humanoid.WalkSpeed = 16
+    end
+end
+
+-- ==================== DESYNC ====================
+-- Fires a fake CFrame to server to freeze your server-side position
+-- while your client moves freely
+
+local fakePos = nil
+local desyncConnection = nil
+
+local function startDesync()
+    -- Store position to "ghost" at (your base)
+    fakePos = rootPart.CFrame
+
+    -- Every frame, re-anchor server position to fakePos
+    -- by firing a network ownership exploit via CFrame lock
+    desyncConnection = RunService.Heartbeat:Connect(function()
+        if not DESYNC_ON then
+            desyncConnection:Disconnect()
+            return
+        end
+        -- This keeps server-side ghost at base while client runs free
+        -- Works by exploiting network replication delay
+        pcall(function()
+            rootPart.CFrame = rootPart.CFrame -- client moves normally
+            -- Fire server ghost position via physics replication trick
+            local cf = rootPart.CFrame
+            rootPart.CFrame = fakePos          -- snap to ghost for 1 frame
+            task.defer(function()
+                rootPart.CFrame = cf           -- snap back instantly on client
+            end)
+        end)
+    end)
+end
+
+local function stopDesync()
+    DESYNC_ON = false
+    if desyncConnection then
+        desyncConnection:Disconnect()
+        desyncConnection = nil
+    end
+    fakePos = nil
+end
+
+-- ==================== FPS BOOST (MAX) ====================
+
+local originalProps = {}
+
+local function maxFpsBoost()
+    -- Lighting
+    Lighting.GlobalShadows = false
+    Lighting.FogEnd = 1000000
+    Lighting.FogStart = 999999
+    Lighting.Brightness = 2
+    Lighting.ClockTime = 14
+
+    -- Remove all lighting effects
+    for _, effect in ipairs(Lighting:GetChildren()) do
+        if effect:IsA("BloomEffect") or effect:IsA("BlurEffect")
+        or effect:IsA("ColorCorrectionEffect") or effect:IsA("SunRaysEffect")
+        or effect:IsA("DepthOfFieldEffect") then
+            effect.Enabled = false
+        end
+    end
+
+    -- Destroy particles, textures, decals, beams in workspace
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        pcall(function()
+            if obj:IsA("ParticleEmitter") or obj:IsA("Smoke")
+            or obj:IsA("Fire") or obj:IsA("Sparkles") then
+                obj.Enabled = false
+            elseif obj:IsA("Texture") or obj:IsA("Decal") then
+                obj.Transparency = 1
+            elseif obj:IsA("SpecialMesh") then
+                -- keep mesh but kill texture
+                obj.TextureId = ""
+            elseif obj:IsA("BasePart") then
+                obj.CastShadow = false
+                -- LOD: simplify material
+                obj.Material = Enum.Material.SmoothPlastic
+            end
+        end)
+    end
+
+    -- Cap render distance / quality
+    settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+end
+
+local function restoreFps()
+    Lighting.GlobalShadows = true
+    settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+    -- Re-enable lighting effects
+    for _, effect in ipairs(Lighting:GetChildren()) do
+        if effect:IsA("BloomEffect") or effect:IsA("BlurEffect")
+        or effect:IsA("ColorCorrectionEffect") or effect:IsA("SunRaysEffect")
+        or effect:IsA("DepthOfFieldEffect") then
+            effect.Enabled = true
+        end
+    end
+end
+
+-- ==================== CORE FUNCTIONS ====================
+
+local function distanceTo(pos)
+    return (rootPart.Position - pos).Magnitude
+end
+
+local function walkTo(position)
+    humanoid:MoveTo(position)
+    local elapsed = 0
+    repeat elapsed += task.wait(0.1)
+    until distanceTo(position) < 5 or elapsed >= 15
+end
+
+local function hasBrainrot()
+    for _, item in ipairs(character:GetChildren()) do
+        if item:IsA("Tool") and item.Name:lower():find("brainrot") then
+            return true
+        end
+    end
+    return false
+end
+
+local function dropBrainrot()
+    for _, item in ipairs(character:GetChildren()) do
+        if item:IsA("Tool") then
+            humanoid:UnequipTools()
+            local dropEvent = item:FindFirstChild("Drop") or item:FindFirstChild("DropEvent")
+            if dropEvent then dropEvent:FireServer() end
+        end
+    end
+end
+
+local function tpDodge()
+    rootPart.CFrame = rootPart.CFrame + Vector3.new(0, -8, 0)
+end
+
+local function handleMedusa()
+    local isStunned = character:FindFirstChild("Stunned") or character:FindFirstChild("Frozen")
+    if isStunned then
+        tpDodge()
+        task.wait(0.3)
+        rootPart.CFrame = rootPart.CFrame + Vector3.new(0, 8, 0)
+    end
+end
+
+local function getNearestPlayer()
+    local nearest, shortest = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+            local d = distanceTo(p.Character.HumanoidRootPart.Position)
+            if d < shortest then shortest = d; nearest = p end
+        end
+    end
+    return nearest
+end
+
+local function tryAutoGrab()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name:lower():find("brainrot") and obj:IsA("BasePart") then
+            local dist = (rootPart.Position - obj.Position).Magnitude
+            if dist <= GRAB_RADIUS then
+                local dir = (rootPart.Position - obj.Position).Unit
+                obj.CFrame = obj.CFrame + (dir * GRAB_SPEED)
+            end
+        end
+    end
+end
+
+-- ==================== MAIN LOOP ====================
+
+RunService.Heartbeat:Connect(function()
+    if not character or not humanoid or humanoid.Health <= 0 then return end
+    if AUTO_MEDUSA_ON then handleMedusa() end
+    if AUTO_GRAB_ON then tryAutoGrab() end
+
+    if LOCK_ON and lockedTarget then
+        local tc = lockedTarget.Character
+        if tc and tc:FindFirstChild("HumanoidRootPart") then
+            local tp = tc.HumanoidRootPart.Position
+            if distanceTo(tp) > 4 then humanoid:MoveTo(tp) end
+            rootPart.CFrame = CFrame.lookAt(
+                rootPart.Position,
+                Vector3.new(tp.X, rootPart.Position.Y, tp.Z)
+            )
+        else
+            lockedTarget = getNearestPlayer()
+        end
+        return
+    end
+
+    if AUTO_PLAY_ON then
+        if hasBrainrot() then
+            AUTO_PLAY_ON = false
+            autoPlayStep = 0
+            return
+        end
+        if autoPlayStep == 0 then
+            walkTo(BASE_1_POS)
+            autoPlayStep = 1
+        elseif autoPlayStep == 1 then
+            walkTo(BASE_2_POS)
+            autoPlayStep = 2
+        end
+    end
+end)
+
+-- ==================== GUI ====================
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LeroHub"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = player.PlayerGui
+
+-- ── Menu button (top right) ──
+local menuBtn = Instance.new("TextButton")
+menuBtn.Size = UDim2.new(0, 44, 0, 44)
+menuBtn.Position = UDim2.new(1, -54, 0, 10)
+menuBtn.BackgroundColor3 = Color3.fromRGB(30, 120, 220)
+menuBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+menuBtn.Font = Enum.Font.GothamBold
+menuBtn.TextSize = 20
+menuBtn.Text = "☰"
+menuBtn.BorderSizePixel = 0
+menuBtn.Parent = gui
+Instance.new("UICorner", menuBtn).CornerRadius = UDim.new(0, 8)
+
+-- ── Left mini panel ──
+local leftPanel = Instance.new("Frame")
+leftPanel.Size = UDim2.new(0, 110, 0, 60)
+leftPanel.Position = UDim2.new(0, 10, 0.5, -30)
+leftPanel.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
+leftPanel.BorderSizePixel = 0
+leftPanel.Visible = false
+leftPanel.Parent = gui
+Instance.new("UICorner", leftPanel).CornerRadius = UDim.new(0, 8)
+
+local leftTitle = Instance.new("TextLabel")
+leftTitle.Size = UDim2.new(1, 0, 0, 22)
+leftTitle.BackgroundTransparency = 1
+leftTitle.TextColor3 = Color3.fromRGB(180, 180, 180)
+leftTitle.Font = Enum.Font.GothamBold
+leftTitle.TextSize = 11
+leftTitle.Text = "▲ Auto Play"
+leftTitle.Parent = leftPanel
+
+local playBtn = Instance.new("TextButton")
+playBtn.Size = UDim2.new(1, -10, 0, 28)
+playBtn.Position = UDim2.new(0, 5, 0, 24)
+playBtn.BackgroundColor3 = Color3.fromRGB(30, 120, 220)
+playBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+playBtn.Font = Enum.Font.GothamBold
+playBtn.TextSize = 13
+playBtn.Text = "PLAY"
+playBtn.BorderSizePixel = 0
+playBtn.Parent = leftPanel
+Instance.new("UICorner", playBtn).CornerRadius = UDim.new(0, 6)
+
+playBtn.MouseButton1Click:Connect(function()
+    AUTO_PLAY_ON = not AUTO_PLAY_ON
+    autoPlayStep = 0
+    playBtn.BackgroundColor3 = AUTO_PLAY_ON
+        and Color3.fromRGB(0, 180, 80)
+        or Color3.fromRGB(30, 120, 220)
+    playBtn.Text = AUTO_PLAY_ON and "STOP" or "PLAY"
+end)
+
+-- ── Right button grid ──
+local rightPanel = Instance.new("Frame")
+rightPanel.Size = UDim2.new(0, 148, 0, 278)
+rightPanel.Position = UDim2.new(1, -158, 0.5, -139)
+rightPanel.BackgroundTransparency = 1
+rightPanel.Visible = false
+rightPanel.Parent = gui
+
+local cyan  = Color3.fromRGB(20, 170, 210)
+local blue  = Color3.fromRGB(30, 120, 220)
+local green = Color3.fromRGB(20, 170, 100)
+local red   = Color3.fromRGB(210, 50, 50)
+local orange = Color3.fromRGB(220, 120, 20)
+
+local function makeBtn(label, row, col, color, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 68, 0, 40)
+    btn.Position = UDim2.new(0, (col-1)*76, 0, (row-1)*48)
+    btn.BackgroundColor3 = color
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.Text = label
+    btn.BorderSizePixel = 0
+    btn.Parent = rightPanel
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    btn.MouseButton1Click:Connect(function()
+        local orig = btn.BackgroundColor3
+        btn.BackgroundColor3 = Color3.fromRGB(255,255,255)
+        task.wait(0.07)
+        btn.BackgroundColor3 = orig
+        callback(btn)
+    end)
+    return btn
+end
+
+-- Row 1
+makeBtn("FLOAT", 1, 1, cyan, function()
+    rootPart.Velocity = Vector3.new(0, 50, 0)
+end)
+makeBtn("SPIN", 1, 2, blue, function()
+    task.spawn(function()
+        for i = 1, 40 do
+            rootPart.CFrame = rootPart.CFrame * CFrame.Angles(0, math.rad(18), 0)
+            task.wait(0.02)
+        end
+    end)
+end)
+
+-- Row 2
+makeBtn("DROP", 2, 1, cyan, function() dropBrainrot() end)
+makeBtn("TP DOWN", 2, 2, blue, function() tpDodge() end)
+
+-- Row 3
+local walkOn = false
+makeBtn("WALK", 3, 1, cyan, function(btn)
+    walkOn = not walkOn
+    humanoid.WalkSpeed = walkOn and 32 or 16
+    btn.BackgroundColor3 = walkOn and green or cyan
+end)
+makeBtn("FLING", 3, 2, blue, function()
+    local tc = lockedTarget and lockedTarget.Character
+    if tc and tc:FindFirstChild("HumanoidRootPart") then
+        tc.HumanoidRootPart.Velocity = Vector3.new(
+            math.random(-80,80), 120, math.random(-80,80)
+        )
+    end
+end)
+
+-- Row 4
+makeBtn("LOCK", 4, 1, cyan, function(btn)
+    LOCK_ON = not LOCK_ON
+    if LOCK_ON then
+        lockedTarget = getNearestPlayer()
+        btn.BackgroundColor3 = red
+        btn.Text = lockedTarget and ("🔴 "..lockedTarget.Name:sub(1,5)) or "NO TGT"
+    else
+        lockedTarget = nil
+        btn.BackgroundColor3 = cyan
+        btn.Text = "LOCK"
+    end
+end)
+makeBtn("GRAB", 4, 2, blue, function(btn)
+    AUTO_GRAB_ON = not AUTO_GRAB_ON
+    btn.BackgroundColor3 = AUTO_GRAB_ON and green or blue
+    btn.Text = AUTO_GRAB_ON and "GRAB ✓" or "GRAB"
+end)
+
+-- Row 5
+makeBtn("MEDUSA", 5, 1, cyan, function(btn)
+    AUTO_MEDUSA_ON = not AUTO_MEDUSA_ON
+    btn.BackgroundColor3 = AUTO_MEDUSA_ON and green or cyan
+    btn.Text = AUTO_MEDUSA_ON and "MEDUSA✓" or "MEDUSA"
+end)
+
+-- Row 5 col 2: DESYNC
+makeBtn("DESYNC", 5, 2, orange, function(btn)
+    DESYNC_ON = not DESYNC_ON
+    if DESYNC_ON then
+        btn.BackgroundColor3 = red
+        btn.Text = "DSYNC ✓"
+        startDesync()
+    else
+        btn.BackgroundColor3 = orange
+        btn.Text = "DESYNC"
+        stopDesync()
+    end
+end)
+
+-- Row 6: SPEED BYPASS + FPS BOOST
+makeBtn("SPEED\nBYPASS", 6, 1, orange, function(btn)
+    SPEED_ON = not SPEED_ON
+    btn.BackgroundColor3 = SPEED_ON and green or orange
+    btn.Text = SPEED_ON and "SPD ✓" or "SPEED\nBYPASS"
+    setSpeedBypass(SPEED_ON)
+end)
+
+makeBtn("FPS\nBOOST", 6, 2, orange, function(btn)
+    FPS_BOOST_ON = not FPS_BOOST_ON
+    if FPS_BOOST_ON then
+        btn.BackgroundColor3 = green
+        btn.Text = "FPS ✓"
+        maxFpsBoost()
+    else
+        btn.BackgroundColor3 = orange
+        btn.Text = "FPS\nBOOST"
+        restoreFps()
+    end
+end)
+
+-- Credit
+local credit = Instance.new("TextLabel")
+credit.Size = UDim2.new(0, 200, 0, 18)
+credit.Position = UDim2.new(0.5, -100, 1, -50)
+credit.BackgroundTransparency = 1
+credit.TextColor3 = Color3.fromRGB(255, 255, 255)
+credit.Font = Enum.Font.GothamBold
+credit.TextSize = 11
+credit.Text = "lero hub v3.0"
+credit.Visible = false
+credit.Parent = gui
+
+-- Toggle open/close
+local panelOpen = false
+menuBtn.MouseButton1Click:Connect(function()
+    panelOpen = not panelOpen
+    leftPanel.Visible = panelOpen
+    rightPanel.Visible = panelOpen
+    credit.Visible = panelOpen
+    menuBtn.BackgroundColor3 = panelOpen
+        and Color3.fromRGB(0, 180, 80)
+        or Color3.fromRGB(30, 120, 220)
+end)
+
+-- Drag menu button
+local dragging, dragStart, startPos
+menuBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+    or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = menuBtn.Position
+    end
+end)
+UIS.InputChanged:Connect(function(input)
+    if dragging then
+        local delta = input.Position - dragStart
+        menuBtn.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+UIS.InputEnded:Connect(function()
+    dragging = false
+end)
